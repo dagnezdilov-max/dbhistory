@@ -809,10 +809,11 @@ app.get("/diff", requireAuth, async (req, res) => {
     ? allSnaps
     : sampleSnapshots([...allSnaps].reverse()).reverse();
 
-  // Keep the original growth calculation based on the latest two actual
-  // snapshots in the selected period, not on the sampled display columns.
+  // Percentage change uses the latest two actual snapshots. Monthly average
+  // uses the endpoints of the displayed period (including sampled history).
   const latest = allSnaps[0];
   const previous = allSnaps[1];
+  const earliest = snaps[snaps.length - 1];
   const snapIds = [...new Set([...snaps, ...allSnaps.slice(0, 2)].map(s => s.id))];
   const sizesRes = snapIds.length ? await pool.query(
     `SELECT snapshot_id, datname, size_bytes
@@ -859,18 +860,18 @@ app.get("/diff", requireAuth, async (req, res) => {
     return `${n}%`;
   }
 
-  function estMonthly(last: number, prev: number, days: number): string {
-    if (!Number.isFinite(last) || !Number.isFinite(prev)) return "";
-    if (days <= 0) return "";
-    const perDay = (last - prev) / days;
-    const perMonth = perDay * 30;
-    return fmtBytesPretty(Math.max(0, Math.round(perMonth)));
+  function avgMonthly(last: number, first: number, days: number): string {
+    if (!Number.isFinite(last) || !Number.isFinite(first) || !Number.isFinite(days) || days <= 0) return "";
+    const perMonth = Math.round((last - first) * 30 / days);
+    return (perMonth < 0 ? "-" : "") + fmtBytesPretty(Math.abs(perMonth));
   }
 
   const lastAt = latest ? new Date(latest.snapshot_at).getTime() : NaN;
-  const prevAt = previous ? new Date(previous.snapshot_at).getTime() : NaN;
-  const daysBetween = Number.isFinite(prevAt) ? Math.max(1, Math.round((lastAt - prevAt) / (1000 * 60 * 60 * 24))) : 0;
+  const firstAt = earliest ? new Date(earliest.snapshot_at).getTime() : NaN;
+  const daysBetween = (lastAt - firstAt) / (1000 * 60 * 60 * 24);
 
+  const firstSnapId = Number(earliest?.id);
+  const totalFirst = totalsBySnap.get(firstSnapId) || 0;
   const totalLast = totalsBySnap.get(Number(latest?.id)) || 0;
   const totalPrev = totalsBySnap.get(Number(previous?.id)) || 0;
 
@@ -950,7 +951,7 @@ app.get("/diff", requireAuth, async (req, res) => {
     <div class="muted" style="margin-top:8px">${period === "latest"
       ? `Showing the latest ${snaps.length} snapshots.`
       : `Showing ${snaps.length} of ${allSnaps.length} snapshots, evenly spaced by time when possible.`}
-      % and ~Monthly use the latest two actual snapshots in the selected period.</div>
+      % compares the latest two actual snapshots. Monthly avg shows the average change per 30 days from the first to the last displayed snapshot.</div>
   </div>
 
   <div class="card table-scroll">
@@ -961,7 +962,7 @@ app.get("/diff", requireAuth, async (req, res) => {
           <th>Database</th>
           ${snapHeaders.map((h) => `<th>${escapeHtml(h)}</th>`).join("")}
           <th>%</th>
-          <th>~Monthly</th>
+          <th>Monthly avg</th>
         </tr>
       </thead>
       <tbody>
@@ -973,12 +974,13 @@ app.get("/diff", requireAuth, async (req, res) => {
             const prevId = Number(previous?.id);
             const last = m.get(newestId) || 0;
             const prev = Number.isFinite(prevId) ? (m.get(prevId) || 0) : 0;
+            const first = m.get(firstSnapId) || 0;
             return `
               <tr>
                 <td>${escapeHtml(db)}</td>
                 ${vals.map((v) => `<td>${escapeHtml(fmtBytesPretty(v))}</td>`).join("")}
                 <td>${escapeHtml(pctChange(last, prev))}</td>
-                <td>${escapeHtml(estMonthly(last, prev, daysBetween))}</td>
+                <td>${escapeHtml(avgMonthly(last, first, daysBetween))}</td>
               </tr>
             `;
           })
@@ -987,7 +989,7 @@ app.get("/diff", requireAuth, async (req, res) => {
           <td><b>Total</b></td>
           ${snapIdByIdx.map((sid) => `<td><b>${escapeHtml(fmtBytesPretty(totalsBySnap.get(sid) || 0))}</b></td>`).join("")}
           <td><b>${escapeHtml(pctChange(totalLast, totalPrev))}</b></td>
-          <td><b>${escapeHtml(estMonthly(totalLast, totalPrev, daysBetween))}</b></td>
+          <td><b>${escapeHtml(avgMonthly(totalLast, totalFirst, daysBetween))}</b></td>
         </tr>
       </tbody>
     </table>

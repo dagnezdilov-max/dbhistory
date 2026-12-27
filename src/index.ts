@@ -809,12 +809,9 @@ app.get("/diff", requireAuth, async (req, res) => {
     ? allSnaps
     : sampleSnapshots([...allSnaps].reverse()).reverse();
 
-  // Percentage change uses the latest two actual snapshots. Monthly average
-  // uses the endpoints of the displayed period (including sampled history).
-  const latest = allSnaps[0];
-  const previous = allSnaps[1];
-  const earliest = snaps[snaps.length - 1];
-  const snapIds = [...new Set([...snaps, ...allSnaps.slice(0, 2)].map(s => s.id))];
+  // Both growth metrics use only the displayed snapshots.
+  const latest = snaps[0];
+  const snapIds = snaps.map(s => s.id);
   const sizesRes = snapIds.length ? await pool.query(
     `SELECT snapshot_id, datname, size_bytes
      FROM db_sizes
@@ -852,28 +849,31 @@ app.get("/diff", requireAuth, async (req, res) => {
   const snapHeaders = snapsAsc.map((s) => new Date(s.snapshot_at).toISOString().slice(0, 10));
   const snapIdByIdx = snapsAsc.map((s) => Number(s.id));
 
-  function pctChange(last: number, prev: number): string {
-    if (!Number.isFinite(last) || !Number.isFinite(prev)) return "";
-    if (prev === 0) return "";
-    const p = ((last - prev) / prev) * 100;
-    const n = Math.round(p * 10) / 10;
-    return `${n}%`;
+  function growthMetrics(values: number[]): { pct: string; monthly: string } {
+    const empty = { pct: "", monthly: "" };
+    const firstIdx = values.findIndex(v => Number.isFinite(v) && v > 0);
+    const lastIdx = values.length - 1;
+    // A row needs at least two displayed measurements after its own baseline.
+    if (firstIdx < 0 || firstIdx >= lastIdx) return empty;
+
+    const first = values[firstIdx];
+    const last = values[lastIdx];
+    if (!Number.isFinite(last)) return empty;
+    const change = last - first;
+    const pct = `${Math.round(change / first * 1000) / 10}%`;
+
+    const firstAt = new Date(snapsAsc[firstIdx].snapshot_at).getTime();
+    const lastAt = new Date(snapsAsc[lastIdx].snapshot_at).getTime();
+    const days = (lastAt - firstAt) / (1000 * 60 * 60 * 24);
+    if (!Number.isFinite(days) || days <= 0) return { pct, monthly: "" };
+
+    const perMonth = Math.round(change * 30 / days);
+    const monthly = (perMonth < 0 ? "-" : "") + fmtBytesPretty(Math.abs(perMonth));
+    return { pct, monthly };
   }
 
-  function avgMonthly(last: number, first: number, days: number): string {
-    if (!Number.isFinite(last) || !Number.isFinite(first) || !Number.isFinite(days) || days <= 0) return "";
-    const perMonth = Math.round((last - first) * 30 / days);
-    return (perMonth < 0 ? "-" : "") + fmtBytesPretty(Math.abs(perMonth));
-  }
-
-  const lastAt = latest ? new Date(latest.snapshot_at).getTime() : NaN;
-  const firstAt = earliest ? new Date(earliest.snapshot_at).getTime() : NaN;
-  const daysBetween = (lastAt - firstAt) / (1000 * 60 * 60 * 24);
-
-  const firstSnapId = Number(earliest?.id);
-  const totalFirst = totalsBySnap.get(firstSnapId) || 0;
-  const totalLast = totalsBySnap.get(Number(latest?.id)) || 0;
-  const totalPrev = totalsBySnap.get(Number(previous?.id)) || 0;
+  const totalValues = snapIdByIdx.map(sid => totalsBySnap.get(sid) || 0);
+  const totalGrowth = growthMetrics(totalValues);
 
   res.type("html").send(`
 <!doctype html>
@@ -951,7 +951,7 @@ app.get("/diff", requireAuth, async (req, res) => {
     <div class="muted" style="margin-top:8px">${period === "latest"
       ? `Showing the latest ${snaps.length} snapshots.`
       : `Showing ${snaps.length} of ${allSnaps.length} snapshots, evenly spaced by time when possible.`}
-      % compares the latest two actual snapshots. Monthly avg shows the average change per 30 days from the first to the last displayed snapshot.</div>
+      % and Monthly avg use each row's own first non-zero displayed snapshot and the latest displayed snapshot. Monthly avg is normalized to 30 days.</div>
   </div>
 
   <div class="card table-scroll">
@@ -970,26 +970,22 @@ app.get("/diff", requireAuth, async (req, res) => {
           .map((db) => {
             const m = byDb.get(db)!;
             const vals = snapIdByIdx.map((sid) => m.get(sid) || 0);
-            const newestId = Number(latest?.id);
-            const prevId = Number(previous?.id);
-            const last = m.get(newestId) || 0;
-            const prev = Number.isFinite(prevId) ? (m.get(prevId) || 0) : 0;
-            const first = m.get(firstSnapId) || 0;
+            const growth = growthMetrics(vals);
             return `
               <tr>
                 <td>${escapeHtml(db)}</td>
                 ${vals.map((v) => `<td>${escapeHtml(fmtBytesPretty(v))}</td>`).join("")}
-                <td>${escapeHtml(pctChange(last, prev))}</td>
-                <td>${escapeHtml(avgMonthly(last, first, daysBetween))}</td>
+                <td>${escapeHtml(growth.pct)}</td>
+                <td>${escapeHtml(growth.monthly)}</td>
               </tr>
             `;
           })
           .join("")}
         <tr>
           <td><b>Total</b></td>
-          ${snapIdByIdx.map((sid) => `<td><b>${escapeHtml(fmtBytesPretty(totalsBySnap.get(sid) || 0))}</b></td>`).join("")}
-          <td><b>${escapeHtml(pctChange(totalLast, totalPrev))}</b></td>
-          <td><b>${escapeHtml(avgMonthly(totalLast, totalFirst, daysBetween))}</b></td>
+          ${totalValues.map(v => `<td><b>${escapeHtml(fmtBytesPretty(v))}</b></td>`).join("")}
+          <td><b>${escapeHtml(totalGrowth.pct)}</b></td>
+          <td><b>${escapeHtml(totalGrowth.monthly)}</b></td>
         </tr>
       </tbody>
     </table>

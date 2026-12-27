@@ -720,6 +720,45 @@ app.get("/charts", requireAuth, async (req, res) => {
 
 app.get("/diff", requireAuth, async (req, res) => {
   const server = typeof req.query?.server === "string" ? req.query.server : "";
+  const periods = [
+    { value: "all", label: "All history" },
+    { value: "latest", label: "Last 10 snapshots" },
+    { value: "10", label: "Last 10 days" },
+    { value: "30", label: "Last 30 days" },
+    { value: "90", label: "Last 90 days" },
+    { value: "180", label: "Last 180 days" },
+    { value: "365", label: "Last 365 days" },
+    { value: "custom", label: "Custom dates" }
+  ];
+  const requestedPeriod = typeof req.query?.period === "string" ? req.query.period : "";
+  const period = periods.some(p => p.value === requestedPeriod) ? requestedPeriod : "all";
+  const from = typeof req.query?.from === "string" ? req.query.from : "";
+  const to = typeof req.query?.to === "string" ? req.query.to : "";
+
+  const isDateOnly = (value: string): boolean => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+    const date = new Date(value + "T00:00:00Z");
+    return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
+  };
+
+  let fromAt: string | null = null;
+  let toAt: string | null = null;
+  let rangeError = "";
+
+  if (period === "custom") {
+    if (!isDateOnly(from) || !isDateOnly(to) || from > to) {
+      rangeError = "Choose a valid start and end date (start must not be after end).";
+    } else {
+      fromAt = from + "T00:00:00Z";
+      const end = new Date(to + "T00:00:00Z");
+      end.setUTCDate(end.getUTCDate() + 1);
+      toAt = end.toISOString();
+    }
+  } else if (period !== "all" && period !== "latest") {
+    const now = new Date();
+    fromAt = new Date(now.getTime() - Number(period) * 86400000).toISOString();
+    toAt = now.toISOString();
+  }
 
   const serversRes = await pool.query(
     `SELECT DISTINCT COALESCE(server_name, '') AS server_name
@@ -728,32 +767,59 @@ app.get("/diff", requireAuth, async (req, res) => {
   );
   const servers = serversRes.rows.map((r) => String(r.server_name || ""));
 
-  const snapsRes = await pool.query(
+  type DiffSnapshot = { id: string; snapshot_at: Date };
+  const snapsRes = rangeError ? { rows: [] as DiffSnapshot[] } : await pool.query<DiffSnapshot>(
     `SELECT id, snapshot_at
      FROM snapshots
      WHERE ($1 = '' OR server_name = $1)
-     ORDER BY snapshot_at DESC
-     LIMIT 10`,
-    [server]
+       AND ($2::timestamptz IS NULL OR snapshot_at >= $2)
+       AND ($3::timestamptz IS NULL OR snapshot_at < $3)
+     ORDER BY snapshot_at DESC, id DESC
+     ${period === "latest" ? "LIMIT 10" : ""}`,
+    [server, fromAt, toAt]
   );
-  const snaps = snapsRes.rows;
+  const allSnaps = snapsRes.rows;
 
-  if (snaps.length === 0) {
-    return res.type("html").send(`
-<!doctype html><html><head><meta charset="utf-8"/><title>Diff</title></head>
-<body style="font-family:system-ui,Segoe UI,Arial;margin:18px">
-  <p><a href="/">Back</a></p>
-  <p>No snapshots yet.</p>
-</body></html>`);
+  // Choose real snapshots closest to evenly spaced time targets.
+  // Always keep both endpoints and reserve enough distinct snapshots
+  // for the remaining targets, even when the measurements are irregular.
+  function sampleSnapshots(ascending: DiffSnapshot[], limit = 10): DiffSnapshot[] {
+    if (ascending.length <= limit) return ascending.slice();
+    const times = ascending.map(s => new Date(s.snapshot_at).getTime());
+    const lastIndex = ascending.length - 1;
+    const selected = [ascending[0]];
+    let previousIndex = 0;
+    for (let i = 1; i < limit - 1; i++) {
+      const target = times[0] + (times[lastIndex] - times[0]) * i / (limit - 1);
+      const minIndex = previousIndex + 1;
+      const maxIndex = lastIndex - (limit - 1 - i);
+      let best = minIndex;
+      for (let j = minIndex + 1; j <= maxIndex; j++) {
+        if (Math.abs(times[j] - target) < Math.abs(times[best] - target)) best = j;
+        if (times[j] > target) break;
+      }
+      selected.push(ascending[best]);
+      previousIndex = best;
+    }
+    selected.push(ascending[lastIndex]);
+    return selected;
   }
 
-  const snapIds = snaps.map((s) => s.id);
-  const sizesRes = await pool.query(
+  const snaps = period === "latest"
+    ? allSnaps
+    : sampleSnapshots([...allSnaps].reverse()).reverse();
+
+  // Keep the original growth calculation based on the latest two actual
+  // snapshots in the selected period, not on the sampled display columns.
+  const latest = allSnaps[0];
+  const previous = allSnaps[1];
+  const snapIds = [...new Set([...snaps, ...allSnaps.slice(0, 2)].map(s => s.id))];
+  const sizesRes = snapIds.length ? await pool.query(
     `SELECT snapshot_id, datname, size_bytes
      FROM db_sizes
      WHERE snapshot_id = ANY($1::bigint[])`,
     [snapIds]
-  );
+  ) : { rows: [] };
 
   // Map: datname -> Map<snapshot_id, size_bytes>
   const byDb = new Map<string, Map<number, number>>();
@@ -767,14 +833,14 @@ app.get("/diff", requireAuth, async (req, res) => {
 
   // Totals per snapshot
   const totalsBySnap = new Map<number, number>();
-  for (const sid of snapIds) totalsBySnap.set(sid, 0);
+  for (const sid of snapIds) totalsBySnap.set(Number(sid), 0);
   for (const r of sizesRes.rows) {
     const sid = Number(r.snapshot_id);
     totalsBySnap.set(sid, (totalsBySnap.get(sid) || 0) + Number(r.size_bytes || 0));
   }
 
   // Sort DBs by last snapshot size desc
-  const lastSnapId = Number(snaps[0].id);
+  const lastSnapId = Number(latest?.id);
   const dbsSorted = Array.from(byDb.keys()).sort((a, b) => {
     const aa = byDb.get(a)!.get(lastSnapId) || 0;
     const bb = byDb.get(b)!.get(lastSnapId) || 0;
@@ -801,12 +867,12 @@ app.get("/diff", requireAuth, async (req, res) => {
     return fmtBytesPretty(Math.max(0, Math.round(perMonth)));
   }
 
-  const lastAt = new Date(snaps[0].snapshot_at).getTime();
-  const prevAt = snaps.length > 1 ? new Date(snaps[1].snapshot_at).getTime() : NaN;
+  const lastAt = latest ? new Date(latest.snapshot_at).getTime() : NaN;
+  const prevAt = previous ? new Date(previous.snapshot_at).getTime() : NaN;
   const daysBetween = Number.isFinite(prevAt) ? Math.max(1, Math.round((lastAt - prevAt) / (1000 * 60 * 60 * 24))) : 0;
 
-  const totalLast = totalsBySnap.get(Number(snaps[0].id)) || 0;
-  const totalPrev = snaps.length > 1 ? (totalsBySnap.get(Number(snaps[1].id)) || 0) : 0;
+  const totalLast = totalsBySnap.get(Number(latest?.id)) || 0;
+  const totalPrev = totalsBySnap.get(Number(previous?.id)) || 0;
 
   res.type("html").send(`
 <!doctype html>
@@ -823,7 +889,8 @@ app.get("/diff", requireAuth, async (req, res) => {
     th,td{border-bottom:1px solid #eee;padding:8px;text-align:right}
     th:first-child, td:first-child{text-align:left}
     th{position:sticky;top:0;background:#fafafa}
-    select,button{padding:8px}
+    select,input,button{padding:8px}
+    .table-scroll{overflow-x:auto}
     .muted{color:#666}
   </style>
 </head>
@@ -849,13 +916,46 @@ app.get("/diff", requireAuth, async (req, res) => {
             .join("")}
         </select>
       </div>
+      <div>
+        <div class="muted">Period</div>
+        <select name="period" id="diff-period">
+          ${periods.map(p => `<option value="${p.value}" ${period === p.value ? "selected" : ""}>${escapeHtml(p.label)}</option>`).join("")}
+        </select>
+      </div>
+      <div id="diff-dates" style="display:${period === "custom" ? "flex" : "none"};gap:10px;flex-wrap:wrap">
+        <div>
+          <div class="muted">From (UTC)</div>
+          <input type="date" name="from" value="${escapeHtml(from)}" ${period === "custom" ? "required" : "disabled"}/>
+        </div>
+        <div>
+          <div class="muted">To (UTC)</div>
+          <input type="date" name="to" value="${escapeHtml(to)}" ${period === "custom" ? "required" : "disabled"}/>
+        </div>
+      </div>
       <button type="submit">Apply</button>
     </form>
-    <div class="muted" style="margin-top:8px">Showing last 10 snapshots. Extra columns: % change (last vs prev), estimated monthly growth.</div>
+    <script>
+      const periodSelect = document.getElementById("diff-period");
+      const dateFields = document.getElementById("diff-dates");
+      periodSelect.addEventListener("change", () => {
+        const custom = periodSelect.value === "custom";
+        dateFields.style.display = custom ? "flex" : "none";
+        dateFields.querySelectorAll("input").forEach(input => {
+          input.disabled = !custom;
+          input.required = custom;
+        });
+      });
+    </script>
+    ${rangeError ? `<div style="color:#b00020;margin-top:8px">${escapeHtml(rangeError)}</div>` : ""}
+    <div class="muted" style="margin-top:8px">${period === "latest"
+      ? `Showing the latest ${snaps.length} snapshots.`
+      : `Showing ${snaps.length} of ${allSnaps.length} snapshots, evenly spaced by time when possible.`}
+      % and ~Monthly use the latest two actual snapshots in the selected period.</div>
   </div>
 
-  <div class="card">
-    <table>
+  <div class="card table-scroll">
+    ${snaps.length === 0 ? '<p class="muted">No snapshots in the selected period.</p>' : ''}
+    <table style="${snaps.length === 0 ? 'display:none' : ''}">
       <thead>
         <tr>
           <th>Database</th>
@@ -869,8 +969,8 @@ app.get("/diff", requireAuth, async (req, res) => {
           .map((db) => {
             const m = byDb.get(db)!;
             const vals = snapIdByIdx.map((sid) => m.get(sid) || 0);
-            const newestId = Number(snaps[0].id);
-            const prevId = snaps.length > 1 ? Number(snaps[1].id) : NaN;
+            const newestId = Number(latest?.id);
+            const prevId = Number(previous?.id);
             const last = m.get(newestId) || 0;
             const prev = Number.isFinite(prevId) ? (m.get(prevId) || 0) : 0;
             return `
